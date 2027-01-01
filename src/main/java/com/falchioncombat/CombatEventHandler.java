@@ -1,0 +1,211 @@
+package com.falchioncombat;
+
+import java.util.HashMap;
+import java.util.Iterator;
+import java.util.Locale;
+import java.util.Map;
+import java.util.UUID;
+import net.minecraft.ChatFormatting;
+import net.minecraft.core.particles.DustParticleOptions;
+import net.minecraft.core.particles.ParticleTypes;
+import net.minecraft.network.chat.Component;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.sounds.SoundEvents;
+import net.minecraft.sounds.SoundSource;
+import net.minecraft.world.effect.MobEffectInstance;
+import net.minecraft.world.effect.MobEffects;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.Vec3;
+import net.minecraftforge.event.TickEvent;
+import net.minecraftforge.event.entity.living.LivingEntityUseItemEvent;
+import net.minecraftforge.event.entity.living.LivingHurtEvent;
+import net.minecraftforge.eventbus.api.SubscribeEvent;
+import org.joml.Vector3f;
+
+public class CombatEventHandler {
+    private static final DustParticleOptions CRIMSON_SLASH =
+            new DustParticleOptions(new Vector3f(0.95F, 0.14F, 0.14F), 1.4F);
+    private static final DustParticleOptions SILVER_SLASH =
+            new DustParticleOptions(new Vector3f(0.95F, 0.97F, 1.0F), 1.15F);
+    private static final DustParticleOptions BLOOD_DROP =
+            new DustParticleOptions(new Vector3f(0.68F, 0.04F, 0.04F), 1.0F);
+    private static final DustParticleOptions GOLD_SPARK =
+            new DustParticleOptions(new Vector3f(1.0F, 0.85F, 0.2F), 1.25F);
+
+    private static final Map<UUID, Long> PARRY_START = new HashMap<>();
+    private static final Map<UUID, Integer> COMBO_STEP = new HashMap<>();
+    private static final Map<UUID, Long> STAGGER_UNTIL = new HashMap<>();
+
+    @SubscribeEvent
+    public static void onGuardStart(LivingEntityUseItemEvent.Start event) {
+        if (event.getEntity() instanceof Player player && event.getItem().getItem() instanceof FalchionWeaponItem) {
+            PARRY_START.put(player.getUUID(), player.level().getGameTime());
+            if (!player.level().isClientSide()) {
+                player.level().playSound(null, player.getX(), player.getY(), player.getZ(),
+                        SoundEvents.ARMOR_EQUIP_IRON, SoundSource.PLAYERS, 0.7F, 1.3F);
+            }
+        }
+    }
+
+    @SubscribeEvent
+    public static void onLivingHurt(LivingHurtEvent event) {
+        LivingEntity victim = event.getEntity();
+        if (victim.level().isClientSide() || !(victim.level() instanceof ServerLevel serverLevel)) return;
+
+        long now = serverLevel.getGameTime();
+        Entity directAttacker = event.getSource().getEntity();
+
+        // 1. Timed Parry & Guard when victim is holding right-click with a Falchion weapon
+        if (victim instanceof Player defender && defender.isUsingItem()
+                && defender.getUseItem().getItem() instanceof FalchionWeaponItem) {
+            long startTick = PARRY_START.getOrDefault(defender.getUUID(), -999L);
+            boolean isPerfectParry = (now - startTick) <= 10L;
+
+            if (isPerfectParry && directAttacker instanceof LivingEntity attacker) {
+                event.setCanceled(true);
+                STAGGER_UNTIL.put(attacker.getUUID(), now + 50L);
+                attacker.addEffect(new MobEffectInstance(MobEffects.MOVEMENT_SLOWDOWN, 50, 5, false, true));
+                attacker.addEffect(new MobEffectInstance(MobEffects.WEAKNESS, 50, 3, false, true));
+
+                Vec3 push = attacker.position().subtract(defender.position()).normalize().scale(0.8);
+                attacker.setDeltaMovement(push.x, 0.25, push.z);
+
+                serverLevel.playSound(null, defender.getX(), defender.getY(), defender.getZ(),
+                        SoundEvents.ANVIL_LAND, SoundSource.PLAYERS, 1.0F, 1.55F);
+                serverLevel.sendParticles(GOLD_SPARK,
+                        defender.getX(), defender.getY() + 1.2, defender.getZ(), 24, 0.5, 0.4, 0.5, 0.15);
+                serverLevel.sendParticles(ParticleTypes.CRIT,
+                        attacker.getX(), attacker.getY() + 2.2, attacker.getZ(), 10, 0.35, 0.2, 0.35, 0.1);
+
+                if (defender instanceof ServerPlayer sp) {
+                    sp.displayClientMessage(
+                            Component.literal("⚡ PARRY! GUARD BREAK").withStyle(ChatFormatting.GOLD, ChatFormatting.BOLD),
+                            true);
+                }
+                return;
+            } else {
+                // Normal Guard block
+                event.setAmount(event.getAmount() * 0.35F);
+                serverLevel.playSound(null, defender.getX(), defender.getY(), defender.getZ(),
+                        SoundEvents.SHIELD_BLOCK, SoundSource.PLAYERS, 1.0F, 0.9F);
+                serverLevel.sendParticles(GOLD_SPARK,
+                        defender.getX(), defender.getY() + 1.1, defender.getZ(), 10, 0.3, 0.3, 0.3, 0.08);
+            }
+        }
+
+        // 2. Player melee combo, crescent slash VFX, blood splatter & cleave
+        if (directAttacker instanceof Player attacker) {
+            ItemStack main = attacker.getMainHandItem();
+            if (main.getItem() instanceof FalchionWeaponItem weapon) {
+                int step = COMBO_STEP.getOrDefault(attacker.getUUID(), 0);
+                COMBO_STEP.put(attacker.getUUID(), (step + 1) % 3);
+
+                boolean isStaggered = STAGGER_UNTIL.getOrDefault(victim.getUUID(), 0L) > now;
+                boolean heavy = (step == 2) || (weapon.weaponType == 2);
+
+                float dmg = event.getAmount();
+                if (isStaggered) {
+                    dmg *= 1.8F;
+                    STAGGER_UNTIL.remove(victim.getUUID());
+                } else if (step == 2) {
+                    dmg *= 1.25F;
+                }
+                event.setAmount(dmg);
+
+                spawnSlashArc(serverLevel, attacker, step, heavy);
+                spawnBlood(serverLevel, victim, heavy ? 16 : 9);
+
+                if (heavy) {
+                    serverLevel.playSound(null, victim.getX(), victim.getY(), victim.getZ(),
+                            SoundEvents.PLAYER_ATTACK_SWEEP, SoundSource.PLAYERS, 1.2F, 0.75F);
+                }
+
+                // AoE cleave for Halberd & Claymore
+                if (weapon.weaponType == 1 || weapon.weaponType == 2) {
+                    double cleaveRange = weapon.weaponType == 1 ? 2.4 : 2.0;
+                    AABB area = victim.getBoundingBox().inflate(cleaveRange, 0.8, cleaveRange);
+                    for (LivingEntity other : serverLevel.getEntitiesOfClass(LivingEntity.class, area)) {
+                        if (other == victim || other == attacker) continue;
+                        if (other instanceof Player) continue;
+                        other.hurt(serverLevel.damageSources().playerAttack(attacker), dmg * 0.55F);
+                        spawnBlood(serverLevel, other, 6);
+                    }
+                }
+
+                // Floating damage readout in action bar
+                if (attacker instanceof ServerPlayer sp) {
+                    String tag = isStaggered ? " CRIT!" : (step == 2 ? " FINISHER" : "");
+                    ChatFormatting color = isStaggered ? ChatFormatting.GOLD : (heavy ? ChatFormatting.RED : ChatFormatting.WHITE);
+                    sp.displayClientMessage(
+                            Component.literal(String.format(Locale.ROOT, "⚔ %.1f%s", dmg, tag)).withStyle(color, ChatFormatting.BOLD),
+                            true);
+                }
+            }
+        }
+    }
+
+    private static void spawnSlashArc(ServerLevel level, LivingEntity attacker, int combo, boolean heavy) {
+        Vec3 look = attacker.getLookAngle().normalize();
+        Vec3 right = new Vec3(-look.z, 0, look.x).normalize();
+        Vec3 origin = attacker.position().add(0, 1.25, 0).add(look.scale(1.6));
+        DustParticleOptions color = heavy ? CRIMSON_SLASH : SILVER_SLASH;
+
+        int points = 14;
+        for (int i = 0; i < points; i++) {
+            double t = -1.0 + (2.0 * i) / (points - 1);
+            Vec3 offset;
+            if (combo == 0) {
+                offset = right.scale(t * 1.65).add(0, t * 0.45, 0).add(look.scale((1.0 - t * t) * 0.8));
+            } else if (combo == 1) {
+                offset = right.scale(-t * 1.75).add(0, -t * 0.35, 0).add(look.scale((1.0 - t * t) * 0.85));
+            } else {
+                // Overhead vertical chop
+                offset = new Vec3(0, -t * 1.5, 0).add(look.scale((1.0 - t * t) * 1.0));
+            }
+            Vec3 p = origin.add(offset);
+            level.sendParticles(color, p.x, p.y, p.z, 1, 0.02, 0.02, 0.02, 0.0);
+        }
+    }
+
+    private static void spawnBlood(ServerLevel level, LivingEntity target, int count) {
+        level.sendParticles(BLOOD_DROP,
+                target.getX(), target.getY() + target.getBbHeight() * 0.6, target.getZ(),
+                count, 0.35, 0.35, 0.35, 0.12);
+    }
+
+    @SubscribeEvent
+    public static void onServerTick(TickEvent.ServerTickEvent event) {
+        if (event.phase != TickEvent.Phase.END || STAGGER_UNTIL.isEmpty()) return;
+        if (event.getServer().getTickCount() % 5 != 0) return;
+
+        long now = event.getServer().overworld().getGameTime();
+        Iterator<Map.Entry<UUID, Long>> it = STAGGER_UNTIL.entrySet().iterator();
+        while (it.hasNext()) {
+            Map.Entry<UUID, Long> entry = it.next();
+            if (entry.getValue() <= now) {
+                it.remove();
+                continue;
+            }
+            for (ServerLevel lvl : event.getServer().getAllLevels()) {
+                Entity e = lvl.getEntity(entry.getKey());
+                if (e instanceof LivingEntity living) {
+                    double ang = (now * 0.35);
+                    double ox = Math.cos(ang) * 0.55;
+                    double oz = Math.sin(ang) * 0.55;
+                    lvl.sendParticles(GOLD_SPARK,
+                            living.getX() + ox, living.getY() + living.getBbHeight() + 0.35, living.getZ() + oz,
+                            1, 0, 0, 0, 0);
+                    lvl.sendParticles(GOLD_SPARK,
+                            living.getX() - ox, living.getY() + living.getBbHeight() + 0.35, living.getZ() - oz,
+                            1, 0, 0, 0, 0);
+                    break;
+                }
+            }
+        }
+    }
+}
