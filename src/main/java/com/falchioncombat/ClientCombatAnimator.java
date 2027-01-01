@@ -1,5 +1,6 @@
 package com.falchioncombat;
 
+import com.mojang.blaze3d.platform.InputConstants;
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.math.Axis;
 import java.util.HashMap;
@@ -10,25 +11,33 @@ import net.minecraft.client.model.PlayerModel;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.client.renderer.MultiBufferSource;
 import net.minecraft.client.renderer.texture.OverlayTexture;
+import net.minecraft.core.particles.ParticleTypes;
+import net.minecraft.sounds.SoundEvents;
 import net.minecraft.util.Mth;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemDisplayContext;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.phys.Vec3;
 import net.minecraftforge.api.distmarker.Dist;
 import net.minecraftforge.client.event.RenderHandEvent;
 import net.minecraftforge.client.event.ViewportEvent;
 import net.minecraftforge.event.TickEvent;
 import net.minecraftforge.eventbus.api.SubscribeEvent;
 import net.minecraftforge.fml.common.Mod;
+import org.lwjgl.glfw.GLFW;
 
 @Mod.EventBusSubscriber(modid = FalchionCombatMod.MOD_ID, bus = Mod.EventBusSubscriber.Bus.FORGE, value = Dist.CLIENT)
 public class ClientCombatAnimator {
     private static final Map<UUID, Float> LAST_ATTACK_ANIM = new HashMap<>();
     private static final Map<UUID, Integer> COMBO_INDEX = new HashMap<>();
     private static final Map<UUID, Long> SWING_START_TICK = new HashMap<>();
+    private static final Map<UUID, Long> ROLL_START_TICK = new HashMap<>();
 
     private static final float SWING_DURATION_TICKS = 11.0F;
+    private static final float ROLL_DURATION_TICKS = 9.0F;
+    private static long lastRollCooldownEnd = 0L;
+    private static boolean rWasDown = false;
     private static float cameraShake = 0.0F;
     private static float cameraPitchKick = 0.0F;
 
@@ -39,6 +48,30 @@ public class ClientCombatAnimator {
         if (mc.level == null || mc.player == null) return;
 
         long now = mc.level.getGameTime();
+        LocalPlayer local = mc.player;
+
+        // Fiery Combat-style directional Dodge Roll on 'R' key
+        if (mc.screen == null && local.getMainHandItem().getItem() instanceof FalchionWeaponItem) {
+            boolean rDown = InputConstants.isKeyDown(mc.getWindow().getWindow(), GLFW.GLFW_KEY_R);
+            if (rDown && !rWasDown && now >= lastRollCooldownEnd) {
+                Vec3 dir = local.getDeltaMovement();
+                Vec3 horiz = new Vec3(dir.x, 0, dir.z);
+                if (horiz.lengthSqr() < 0.002) {
+                    Vec3 look = local.getLookAngle();
+                    horiz = new Vec3(look.x, 0, look.z);
+                }
+                horiz = horiz.normalize().scale(0.82);
+                local.setDeltaMovement(horiz.x, Math.max(local.getDeltaMovement().y, 0.22), horiz.z);
+                ROLL_START_TICK.put(local.getUUID(), now);
+                lastRollCooldownEnd = now + 22L;
+                local.playSound(SoundEvents.PLAYER_ATTACK_SWEEP, 0.65F, 1.45F);
+                mc.level.addParticle(ParticleTypes.CLOUD, local.getX(), local.getY() + 0.2, local.getZ(), 0, 0.05, 0);
+            }
+            rWasDown = rDown;
+        } else {
+            rWasDown = false;
+        }
+
         for (Player p : mc.level.players()) {
             UUID id = p.getUUID();
             float curAnim = p.attackAnim;
@@ -47,7 +80,7 @@ public class ClientCombatAnimator {
                 int nextCombo = (COMBO_INDEX.getOrDefault(id, -1) + 1) % 3;
                 COMBO_INDEX.put(id, nextCombo);
                 SWING_START_TICK.put(id, now);
-                if (p == mc.player) {
+                if (p == local) {
                     cameraShake = (nextCombo == 2) ? 2.8F : 1.6F;
                     cameraPitchKick = (nextCombo == 2) ? 2.0F : 0.6F;
                 }
@@ -59,14 +92,14 @@ public class ClientCombatAnimator {
         cameraPitchKick = (Math.abs(cameraPitchKick) > 0.05F) ? cameraPitchKick * 0.70F : 0.0F;
     }
 
-    private static float getSwingProgress(Player player, float partialTick) {
+    private static float getProgress(Map<UUID, Long> map, Player player, float duration, float partialTick) {
         Minecraft mc = Minecraft.getInstance();
         if (mc.level == null) return -1.0F;
-        Long start = SWING_START_TICK.get(player.getUUID());
+        Long start = map.get(player.getUUID());
         if (start == null) return -1.0F;
         float elapsed = (mc.level.getGameTime() - start) + partialTick;
-        if (elapsed < 0.0F || elapsed > SWING_DURATION_TICKS) return -1.0F;
-        return Mth.clamp(elapsed / SWING_DURATION_TICKS, 0.0F, 1.0F);
+        if (elapsed < 0.0F || elapsed > duration) return -1.0F;
+        return Mth.clamp(elapsed / duration, 0.0F, 1.0F);
     }
 
     private static float easeOutQuad(float t) {
@@ -102,29 +135,37 @@ public class ClientCombatAnimator {
         }
     }
 
-    // TRUE ARTICULATED LIMB ANIMATION — called from PlayerModelMixin at TAIL of setupAnim
+    // TRUE ARTICULATED LIMB ANIMATION — inspired by Fiery Combat x FAnimation
     public static void applyPlayerLimbAnim(Player player, PlayerModel<?> model, int weaponType) {
         float pt = Minecraft.getInstance().getFrameTime();
-        float p = getSwingProgress(player, pt);
+        float roll = getProgress(ROLL_START_TICK, player, ROLL_DURATION_TICKS, pt);
+        float p = getProgress(SWING_START_TICK, player, SWING_DURATION_TICKS, pt);
         boolean guarding = player.isUsingItem() && player.getUseItem().getItem() instanceof FalchionWeaponItem;
-
         float breath = Mth.sin((player.tickCount + pt) * 0.1F) * 0.04F;
 
+        // Directional Dodge Roll tuck animation
+        if (roll >= 0.0F) {
+            float spin = roll * (float) (Math.PI * 2.0);
+            model.body.xRot = spin;
+            model.head.xRot = 0.65F;
+            model.rightArm.xRot = -1.2F + spin * 0.2F;
+            model.leftArm.xRot = -1.2F + spin * 0.2F;
+            model.rightLeg.xRot = -1.0F;
+            model.leftLeg.xRot = -1.0F;
+            syncOverlays(model);
+            return;
+        }
+
         if (guarding) {
-            // Two-handed diagonal knight guard stance (no body wobble!)
             model.body.yRot = 0.28F;
             model.body.xRot = 0.10F;
             model.head.yRot -= 0.20F;
-
             model.rightArm.xRot = -1.35F + breath * 0.5F;
             model.rightArm.yRot = -0.58F;
             model.rightArm.zRot = 0.28F;
-
             model.leftArm.xRot = -1.18F + breath * 0.5F;
             model.leftArm.yRot = 0.56F;
             model.leftArm.zRot = -0.22F;
-
-            // Brace stance only when standing still
             if (player.getDeltaMovement().horizontalDistanceSqr() < 0.002) {
                 model.rightLeg.xRot = -0.26F;
                 model.leftLeg.xRot = 0.26F;
@@ -134,15 +175,24 @@ public class ClientCombatAnimator {
         }
 
         if (p < 0.0F) {
-            // Subtle ready combat idle for arms (legs stay natural vanilla walk!)
-            float rBase = (weaponType == 2) ? -0.68F : -0.46F;
-            model.rightArm.xRot = Mth.lerp(0.55F, model.rightArm.xRot, rBase + breath);
-            model.rightArm.yRot = -0.14F;
-            model.rightArm.zRot = 0.06F;
-            if (weaponType == 2 || weaponType == 1) {
-                // Two-handed resting hold for Claymore & Halberd
-                model.leftArm.xRot = Mth.lerp(0.5F, model.leftArm.xRot, -0.58F - breath * 0.6F);
-                model.leftArm.yRot = 0.34F;
+            // Fiery Combat x FAnimation sprinting with sword trailed behind & two-handed idle
+            boolean sprinting = player.isSprinting();
+            if (sprinting) {
+                model.body.xRot = 0.20F;
+                model.head.xRot -= 0.16F;
+                model.rightArm.xRot = 0.58F + Mth.sin((player.tickCount + pt) * 0.5F) * 0.12F;
+                model.rightArm.yRot = -0.22F;
+                model.rightArm.zRot = 0.18F;
+                model.leftArm.xRot = -0.45F - Mth.sin((player.tickCount + pt) * 0.5F) * 0.25F;
+            } else {
+                float rBase = (weaponType == 2) ? -0.68F : -0.46F;
+                model.rightArm.xRot = Mth.lerp(0.55F, model.rightArm.xRot, rBase + breath);
+                model.rightArm.yRot = -0.14F;
+                model.rightArm.zRot = 0.06F;
+                if (weaponType == 2 || weaponType == 1) {
+                    model.leftArm.xRot = Mth.lerp(0.5F, model.leftArm.xRot, -0.58F - breath * 0.6F);
+                    model.leftArm.yRot = 0.34F;
+                }
             }
             syncOverlays(model);
             return;
@@ -152,53 +202,41 @@ public class ClientCombatAnimator {
         boolean moving = player.getDeltaMovement().horizontalDistanceSqr() > 0.003;
 
         if (combo == 0) {
-            // Đòn 1: Chém chéo (phải-trên -> trái-dưới) với xoay thân + đối trọng tay trái
             model.body.yRot = eval4Phase(p, 0.0F, -0.48F, 0.58F, 0.68F);
             model.body.xRot = eval4Phase(p, 0.0F, -0.06F, 0.18F, 0.12F);
             model.head.yRot -= model.body.yRot * 0.72F;
-
             model.rightArm.xRot = eval4Phase(p, -0.46F, -2.35F, -0.58F, -0.34F);
             model.rightArm.yRot = eval4Phase(p, -0.14F, -0.72F, 0.92F, 1.08F);
             model.rightArm.zRot = eval4Phase(p, 0.06F, -0.48F, 0.42F, 0.52F);
-
             model.leftArm.xRot = eval4Phase(p, -0.25F, -1.05F, 0.52F, 0.38F);
             model.leftArm.yRot = eval4Phase(p, 0.10F, 0.45F, -0.35F, -0.22F);
-
             if (!moving) {
                 model.rightLeg.xRot = eval4Phase(p, 0.0F, -0.10F, -0.42F, -0.32F);
                 model.leftLeg.xRot = eval4Phase(p, 0.0F, 0.15F, 0.46F, 0.34F);
             }
         } else if (combo == 1) {
-            // Đòn 2: Quét ngang ngược (trái -> phải)
             model.body.yRot = eval4Phase(p, 0.0F, 0.54F, -0.56F, -0.66F);
             model.body.xRot = eval4Phase(p, 0.0F, -0.04F, 0.16F, 0.10F);
             model.head.yRot -= model.body.yRot * 0.72F;
-
             model.rightArm.xRot = eval4Phase(p, -0.46F, -1.28F, -1.36F, -1.10F);
             model.rightArm.yRot = eval4Phase(p, -0.14F, 1.04F, -0.96F, -1.12F);
             model.rightArm.zRot = eval4Phase(p, 0.06F, 0.52F, -0.58F, -0.68F);
-
             model.leftArm.xRot = eval4Phase(p, -0.25F, 0.42F, -0.92F, -0.70F);
             model.leftArm.yRot = eval4Phase(p, 0.10F, -0.35F, 0.48F, 0.36F);
-
             if (!moving) {
                 model.rightLeg.xRot = eval4Phase(p, 0.0F, -0.18F, -0.36F, -0.26F);
                 model.leftLeg.xRot = eval4Phase(p, 0.0F, 0.22F, 0.42F, 0.30F);
             }
         } else {
-            // Đòn 3: Bổ dọc 2 tay (giơ thẳng qua đầu -> đập xuống mạnh)
             model.body.yRot = eval4Phase(p, 0.0F, -0.10F, 0.14F, 0.10F);
             model.body.xRot = eval4Phase(p, 0.0F, -0.22F, 0.34F, 0.24F);
             model.head.xRot -= model.body.xRot * 0.45F;
-
             model.rightArm.xRot = eval4Phase(p, -0.46F, -2.86F, -0.34F, -0.18F);
             model.rightArm.yRot = eval4Phase(p, -0.14F, -0.16F, 0.12F, 0.10F);
             model.rightArm.zRot = 0.08F;
-
             model.leftArm.xRot = eval4Phase(p, -0.35F, -2.78F, -0.32F, -0.18F);
             model.leftArm.yRot = eval4Phase(p, 0.24F, 0.22F, -0.16F, -0.12F);
             model.leftArm.zRot = -0.10F;
-
             if (!moving) {
                 model.rightLeg.xRot = eval4Phase(p, 0.0F, -0.10F, -0.54F, -0.40F);
                 model.leftLeg.xRot = eval4Phase(p, 0.0F, 0.14F, 0.56F, 0.42F);
@@ -217,7 +255,6 @@ public class ClientCombatAnimator {
         model.leftPants.copyFrom(model.leftLeg);
     }
 
-    // First-person 4-phase weapon swing & guard
     @SubscribeEvent
     public static void onRenderHand(RenderHandEvent event) {
         if (event.getHand() != InteractionHand.MAIN_HAND) return;
@@ -229,7 +266,7 @@ public class ClientCombatAnimator {
         if (player == null) return;
 
         float pt = event.getPartialTick();
-        float p = getSwingProgress(player, pt);
+        float p = getProgress(SWING_START_TICK, player, SWING_DURATION_TICKS, pt);
         boolean guarding = player.isUsingItem() && player.getUseItem() == stack;
 
         PoseStack pose = event.getPoseStack();
@@ -251,36 +288,26 @@ public class ClientCombatAnimator {
         } else if (p >= 0.0F) {
             int combo = COMBO_INDEX.getOrDefault(player.getUUID(), 0);
             if (combo == 0) {
-                float x = eval4Phase(p, 0.54F, 0.78F, -0.56F, -0.66F);
-                float y = eval4Phase(p, -0.44F, 0.18F, -0.44F, -0.52F);
-                float z = eval4Phase(p, -0.72F, -0.60F, -0.88F, -0.80F);
-                float ry = eval4Phase(p, -12.0F, -48.0F, 92.0F, 108.0F);
-                float rz = eval4Phase(p, 0.0F, -52.0F, 68.0F, 82.0F);
-                float rx = eval4Phase(p, -18.0F, 16.0F, -78.0F, -86.0F);
-                pose.translate(x, y, z);
-                pose.mulPose(Axis.YP.rotationDegrees(ry));
-                pose.mulPose(Axis.ZP.rotationDegrees(rz));
-                pose.mulPose(Axis.XP.rotationDegrees(rx));
+                pose.translate(eval4Phase(p, 0.54F, 0.78F, -0.56F, -0.66F),
+                               eval4Phase(p, -0.44F, 0.18F, -0.44F, -0.52F),
+                               eval4Phase(p, -0.72F, -0.60F, -0.88F, -0.80F));
+                pose.mulPose(Axis.YP.rotationDegrees(eval4Phase(p, -12.0F, -48.0F, 92.0F, 108.0F)));
+                pose.mulPose(Axis.ZP.rotationDegrees(eval4Phase(p, 0.0F, -52.0F, 68.0F, 82.0F)));
+                pose.mulPose(Axis.XP.rotationDegrees(eval4Phase(p, -18.0F, 16.0F, -78.0F, -86.0F)));
             } else if (combo == 1) {
-                float x = eval4Phase(p, 0.54F, -0.62F, 0.68F, 0.78F);
-                float y = eval4Phase(p, -0.44F, -0.22F, -0.20F, -0.32F);
-                float z = eval4Phase(p, -0.72F, -0.58F, -0.86F, -0.76F);
-                float ry = eval4Phase(p, -12.0F, 108.0F, -38.0F, -54.0F);
-                float rz = eval4Phase(p, 0.0F, 74.0F, -54.0F, -68.0F);
-                float rx = eval4Phase(p, -18.0F, -58.0F, -64.0F, -72.0F);
-                pose.translate(x, y, z);
-                pose.mulPose(Axis.YP.rotationDegrees(ry));
-                pose.mulPose(Axis.ZP.rotationDegrees(rz));
-                pose.mulPose(Axis.XP.rotationDegrees(rx));
+                pose.translate(eval4Phase(p, 0.54F, -0.62F, 0.68F, 0.78F),
+                               eval4Phase(p, -0.44F, -0.22F, -0.20F, -0.32F),
+                               eval4Phase(p, -0.72F, -0.58F, -0.86F, -0.76F));
+                pose.mulPose(Axis.YP.rotationDegrees(eval4Phase(p, -12.0F, 108.0F, -38.0F, -54.0F)));
+                pose.mulPose(Axis.ZP.rotationDegrees(eval4Phase(p, 0.0F, 74.0F, -54.0F, -68.0F)));
+                pose.mulPose(Axis.XP.rotationDegrees(eval4Phase(p, -18.0F, -58.0F, -64.0F, -72.0F)));
             } else {
-                float x = eval4Phase(p, 0.54F, 0.24F, 0.16F, 0.16F);
-                float y = eval4Phase(p, -0.44F, 0.44F, -0.60F, -0.68F);
-                float z = eval4Phase(p, -0.72F, -0.60F, -0.92F, -0.82F);
-                float rx = eval4Phase(p, -18.0F, 68.0F, -104.0F, -112.0F);
-                pose.translate(x, y, z);
+                pose.translate(eval4Phase(p, 0.54F, 0.24F, 0.16F, 0.16F),
+                               eval4Phase(p, -0.44F, 0.44F, -0.60F, -0.68F),
+                               eval4Phase(p, -0.72F, -0.60F, -0.92F, -0.82F));
                 pose.mulPose(Axis.YP.rotationDegrees(12.0F));
                 pose.mulPose(Axis.ZP.rotationDegrees(6.0F));
-                pose.mulPose(Axis.XP.rotationDegrees(rx));
+                pose.mulPose(Axis.XP.rotationDegrees(eval4Phase(p, -18.0F, 68.0F, -104.0F, -112.0F)));
             }
         } else {
             pose.translate(0.54F + breathX, -0.44F + breathY, -0.72F);
