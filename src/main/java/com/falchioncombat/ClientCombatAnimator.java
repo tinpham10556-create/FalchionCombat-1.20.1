@@ -31,9 +31,9 @@ public class ClientCombatAnimator {
     private static final Map<UUID, Long> SWING_START_TICK = new HashMap<>();
     private static final Set<UUID> PUSHED_POSE = new HashSet<>();
 
-    private static final float SWING_DURATION_TICKS = 9.0F;
-    private static float cameraShakeIntensity = 0.0F;
-    private static long lastShakeTick = -1L;
+    private static final float SWING_DURATION_TICKS = 11.0F;
+    private static float cameraShake = 0.0F;
+    private static float cameraPitchKick = 0.0F;
 
     @SubscribeEvent
     public static void onClientTick(TickEvent.ClientTickEvent event) {
@@ -46,24 +46,20 @@ public class ClientCombatAnimator {
             UUID id = p.getUUID();
             float curAnim = p.attackAnim;
             float prevAnim = LAST_ATTACK_ANIM.getOrDefault(id, 0.0F);
-            // Detect start of a new swing
             if (curAnim > 0.0F && prevAnim <= 0.001F && p.getMainHandItem().getItem() instanceof FalchionWeaponItem) {
                 int nextCombo = (COMBO_INDEX.getOrDefault(id, -1) + 1) % 3;
                 COMBO_INDEX.put(id, nextCombo);
                 SWING_START_TICK.put(id, now);
                 if (p == mc.player) {
-                    cameraShakeIntensity = (nextCombo == 2) ? 3.2F : 1.7F;
-                    lastShakeTick = now;
+                    cameraShake = (nextCombo == 2) ? 3.8F : 2.1F;
+                    cameraPitchKick = (nextCombo == 2) ? 2.8F : 0.9F;
                 }
             }
             LAST_ATTACK_ANIM.put(id, curAnim);
         }
 
-        if (cameraShakeIntensity > 0.05F) {
-            cameraShakeIntensity *= 0.72F;
-        } else {
-            cameraShakeIntensity = 0.0F;
-        }
+        cameraShake = (Math.abs(cameraShake) > 0.05F) ? cameraShake * 0.72F : 0.0F;
+        cameraPitchKick = (Math.abs(cameraPitchKick) > 0.05F) ? cameraPitchKick * 0.70F : 0.0F;
     }
 
     private static float getSwingProgress(Player player, float partialTick) {
@@ -76,12 +72,40 @@ public class ClientCombatAnimator {
         return Mth.clamp(elapsed / SWING_DURATION_TICKS, 0.0F, 1.0F);
     }
 
-    private static float easeOutCubic(float t) {
-        float u = 1.0F - t;
-        return 1.0F - u * u * u;
+    private static float easeOutQuad(float t) {
+        return 1.0F - (1.0F - t) * (1.0F - t);
     }
 
-    // 1. Custom First-Person 3-Hit Combo & Guard/Parry Stance
+    private static float easeOutQuint(float t) {
+        float u = 1.0F - t;
+        return 1.0F - u * u * u * u * u;
+    }
+
+    private static float easeInOutCubic(float t) {
+        return t < 0.5F ? 4.0F * t * t * t : 1.0F - (float) Math.pow(-2.0F * t + 2.0F, 3.0) * 0.5F;
+    }
+
+    private static float easeOutBack(float t) {
+        float c1 = 1.70158F;
+        float c3 = c1 + 1.0F;
+        float u = t - 1.0F;
+        return 1.0F + c3 * u * u * u + c1 * u * u;
+    }
+
+    // 4-phase animation curve: idle -> anticipation wind-up -> fast snap -> overshoot -> recovery
+    private static float eval4Phase(float p, float idle, float windup, float strike, float overshoot) {
+        if (p < 0.24F) {
+            return Mth.lerp(easeOutQuad(p / 0.24F), idle, windup);
+        } else if (p < 0.46F) {
+            return Mth.lerp(easeOutQuint((p - 0.24F) / 0.22F), windup, strike);
+        } else if (p < 0.70F) {
+            float k = Mth.clamp(easeOutBack((p - 0.46F) / 0.24F), 0.0F, 1.12F);
+            return Mth.lerp(k, strike, overshoot);
+        } else {
+            return Mth.lerp(easeInOutCubic((p - 0.70F) / 0.30F), overshoot, idle);
+        }
+    }
+
     @SubscribeEvent
     public static void onRenderHand(RenderHandEvent event) {
         if (event.getHand() != InteractionHand.MAIN_HAND) return;
@@ -93,7 +117,7 @@ public class ClientCombatAnimator {
         if (player == null) return;
 
         float pt = event.getPartialTick();
-        float prog = getSwingProgress(player, pt);
+        float p = getSwingProgress(player, pt);
         boolean guarding = player.isUsingItem() && player.getUseItem() == stack;
 
         PoseStack pose = event.getPoseStack();
@@ -103,108 +127,93 @@ public class ClientCombatAnimator {
         event.setCanceled(true);
         pose.pushPose();
 
-        if (guarding) {
-            // Knight diagonal parry guard pose with subtle breathing
-            float breath = Mth.sin((player.tickCount + pt) * 0.12F) * 0.012F;
-            pose.translate(0.18F, -0.18F + breath, -0.58F);
-            pose.mulPose(Axis.YP.rotationDegrees(48.0F));
-            pose.mulPose(Axis.ZP.rotationDegrees(42.0F));
-            pose.mulPose(Axis.XP.rotationDegrees(-24.0F));
-        } else if (prog >= 0.0F) {
-            int combo = COMBO_INDEX.getOrDefault(player.getUUID(), 0);
-            float e = easeOutCubic(prog);
-            float arch = Mth.sin(prog * (float) Math.PI);
+        float breathX = Mth.sin((player.tickCount + pt) * 0.08F) * 0.014F;
+        float breathY = Mth.cos((player.tickCount + pt) * 0.16F) * 0.011F;
+        float baseScale = weapon.weaponType == 2 ? 1.22F : (weapon.weaponType == 1 ? 1.15F : 1.06F);
 
+        if (guarding) {
+            pose.translate(0.18F, -0.18F + breathY, -0.58F);
+            pose.mulPose(Axis.YP.rotationDegrees(48.0F));
+            pose.mulPose(Axis.ZP.rotationDegrees(44.0F));
+            pose.mulPose(Axis.XP.rotationDegrees(-24.0F));
+        } else if (p >= 0.0F) {
+            int combo = COMBO_INDEX.getOrDefault(player.getUUID(), 0);
             if (combo == 0) {
-                // Wide diagonal slash: right-high -> left-low
-                float x = Mth.lerp(e, 0.72F, -0.68F);
-                float y = Mth.lerp(e, 0.08F, -0.45F) + arch * 0.12F;
-                float z = -0.65F - arch * 0.25F;
+                // Diagonal slash with wind-up pull-back, snap cut, overshoot, and smooth return
+                float x = eval4Phase(p, 0.54F, 0.78F, -0.56F, -0.66F);
+                float y = eval4Phase(p, -0.44F, 0.18F, -0.44F, -0.52F);
+                float z = eval4Phase(p, -0.72F, -0.60F, -0.88F, -0.80F);
+                float ry = eval4Phase(p, -12.0F, -48.0F, 92.0F, 108.0F);
+                float rz = eval4Phase(p, 0.0F, -52.0F, 68.0F, 82.0F);
+                float rx = eval4Phase(p, -18.0F, 16.0F, -78.0F, -86.0F);
                 pose.translate(x, y, z);
-                pose.mulPose(Axis.YP.rotationDegrees(Mth.lerp(e, -25.0F, 95.0F)));
-                pose.mulPose(Axis.ZP.rotationDegrees(Mth.lerp(e, -40.0F, 65.0F)));
-                pose.mulPose(Axis.XP.rotationDegrees(Mth.lerp(e, -15.0F, -78.0F)));
+                pose.mulPose(Axis.YP.rotationDegrees(ry));
+                pose.mulPose(Axis.ZP.rotationDegrees(rz));
+                pose.mulPose(Axis.XP.rotationDegrees(rx));
             } else if (combo == 1) {
-                // Fast reverse horizontal sweep: left -> right
-                float x = Mth.lerp(e, -0.65F, 0.70F);
-                float y = -0.22F + arch * 0.08F;
-                float z = -0.62F - arch * 0.28F;
+                // Reverse horizontal sweep with hip snap & overshoot
+                float x = eval4Phase(p, 0.54F, -0.62F, 0.68F, 0.78F);
+                float y = eval4Phase(p, -0.44F, -0.22F, -0.20F, -0.32F);
+                float z = eval4Phase(p, -0.72F, -0.58F, -0.86F, -0.76F);
+                float ry = eval4Phase(p, -12.0F, 108.0F, -38.0F, -54.0F);
+                float rz = eval4Phase(p, 0.0F, 74.0F, -54.0F, -68.0F);
+                float rx = eval4Phase(p, -18.0F, -58.0F, -64.0F, -72.0F);
                 pose.translate(x, y, z);
-                pose.mulPose(Axis.YP.rotationDegrees(Mth.lerp(e, 105.0F, -35.0F)));
-                pose.mulPose(Axis.ZP.rotationDegrees(Mth.lerp(e, 70.0F, -55.0F)));
-                pose.mulPose(Axis.XP.rotationDegrees(-62.0F));
+                pose.mulPose(Axis.YP.rotationDegrees(ry));
+                pose.mulPose(Axis.ZP.rotationDegrees(rz));
+                pose.mulPose(Axis.XP.rotationDegrees(rx));
             } else {
-                // Heavy overhead vertical chop slam
-                float x = 0.22F;
-                float y = (prog < 0.3F)
-                        ? Mth.lerp(prog / 0.3F, -0.10F, 0.42F)
-                        : Mth.lerp((prog - 0.3F) / 0.7F, 0.42F, -0.58F);
-                float z = -0.68F - arch * 0.22F;
-                float pitch = (prog < 0.3F)
-                        ? Mth.lerp(prog / 0.3F, 15.0F, 65.0F)
-                        : Mth.lerp((prog - 0.3F) / 0.7F, 65.0F, -98.0F);
+                // Heavy overhead vertical slam with deep anticipation raise & ground-smash overshoot
+                float x = eval4Phase(p, 0.54F, 0.24F, 0.16F, 0.16F);
+                float y = eval4Phase(p, -0.44F, 0.44F, -0.60F, -0.68F);
+                float z = eval4Phase(p, -0.72F, -0.60F, -0.92F, -0.82F);
+                float rx = eval4Phase(p, -18.0F, 68.0F, -104.0F, -112.0F);
                 pose.translate(x, y, z);
-                pose.mulPose(Axis.YP.rotationDegrees(14.0F));
-                pose.mulPose(Axis.ZP.rotationDegrees(8.0F));
-                pose.mulPose(Axis.XP.rotationDegrees(pitch));
+                pose.mulPose(Axis.YP.rotationDegrees(12.0F));
+                pose.mulPose(Axis.ZP.rotationDegrees(6.0F));
+                pose.mulPose(Axis.XP.rotationDegrees(rx));
             }
         } else {
-            // Ready combat idle stance
-            float swayX = Mth.sin((player.tickCount + pt) * 0.08F) * 0.015F;
-            float swayY = Mth.cos((player.tickCount + pt) * 0.16F) * 0.012F;
-            float baseScale = weapon.weaponType == 2 ? 1.18F : (weapon.weaponType == 1 ? 1.12F : 1.04F);
-            pose.translate(0.54F + swayX, -0.44F + swayY, -0.72F);
+            pose.translate(0.54F + breathX, -0.44F + breathY, -0.72F);
             pose.mulPose(Axis.YP.rotationDegrees(-12.0F));
             pose.mulPose(Axis.XP.rotationDegrees(-18.0F));
-            pose.scale(baseScale, baseScale, baseScale);
         }
 
-        // Extra reach/size for claymore & halberd during swings
-        if (prog >= 0.0F || guarding) {
-            float sc = weapon.weaponType == 2 ? 1.22F : (weapon.weaponType == 1 ? 1.15F : 1.05F);
-            pose.scale(sc, sc, sc);
-        }
-
+        pose.scale(baseScale, baseScale, baseScale);
         mc.getItemRenderer().renderStatic(player, stack, ItemDisplayContext.FIRST_PERSON_RIGHT_HAND,
                 false, pose, buffer, player.level(), light, OverlayTexture.NO_OVERLAY,
                 player.getId() + ItemDisplayContext.FIRST_PERSON_RIGHT_HAND.ordinal());
         pose.popPose();
     }
 
-    // 2. Third-Person Dynamic Body Twist & Forward Lunge
     @SubscribeEvent
     public static void onRenderPlayerPre(RenderPlayerEvent.Pre event) {
         Player player = event.getEntity();
         if (!(player.getMainHandItem().getItem() instanceof FalchionWeaponItem)) return;
 
-        float prog = getSwingProgress(player, event.getPartialTick());
+        float p = getSwingProgress(player, event.getPartialTick());
         boolean guarding = player.isUsingItem();
 
-        if (prog >= 0.0F || guarding) {
+        if (p >= 0.0F || guarding) {
             PoseStack pose = event.getPoseStack();
             pose.pushPose();
             PUSHED_POSE.add(player.getUUID());
 
             if (guarding) {
-                // Sturdy crouched guard lean
-                pose.translate(0.0F, -0.05F, 0.0F);
-                pose.mulPose(Axis.XP.rotationDegrees(-6.0F));
-                pose.mulPose(Axis.YP.rotationDegrees(14.0F));
+                pose.translate(0.0F, -0.06F, 0.0F);
+                pose.mulPose(Axis.XP.rotationDegrees(-8.0F));
+                pose.mulPose(Axis.YP.rotationDegrees(16.0F));
             } else {
                 int combo = COMBO_INDEX.getOrDefault(player.getUUID(), 0);
-                float arch = Mth.sin(prog * (float) Math.PI);
                 if (combo == 0) {
-                    // Twist body into diagonal right-to-left cut
-                    pose.mulPose(Axis.YP.rotationDegrees(Mth.lerp(easeOutCubic(prog), -22.0F, 34.0F)));
-                    pose.mulPose(Axis.XP.rotationDegrees(arch * 12.0F));
+                    pose.mulPose(Axis.YP.rotationDegrees(eval4Phase(p, 0.0F, -26.0F, 34.0F, 42.0F)));
+                    pose.mulPose(Axis.XP.rotationDegrees(eval4Phase(p, 0.0F, -8.0F, 15.0F, 10.0F)));
                 } else if (combo == 1) {
-                    // Reverse twist left-to-right
-                    pose.mulPose(Axis.YP.rotationDegrees(Mth.lerp(easeOutCubic(prog), 32.0F, -28.0F)));
-                    pose.mulPose(Axis.XP.rotationDegrees(arch * 10.0F));
+                    pose.mulPose(Axis.YP.rotationDegrees(eval4Phase(p, 0.0F, 32.0F, -30.0F, -38.0F)));
+                    pose.mulPose(Axis.XP.rotationDegrees(eval4Phase(p, 0.0F, -6.0F, 14.0F, 8.0F)));
                 } else {
-                    // Heavy forward lunge slam
-                    pose.mulPose(Axis.XP.rotationDegrees(arch * 22.0F));
-                    pose.translate(0.0F, -arch * 0.10F, 0.0F);
+                    pose.translate(0.0F, eval4Phase(p, 0.0F, 0.04F, -0.11F, -0.07F), 0.0F);
+                    pose.mulPose(Axis.XP.rotationDegrees(eval4Phase(p, 0.0F, -14.0F, 26.0F, 18.0F)));
                 }
             }
         }
@@ -217,19 +226,19 @@ public class ClientCombatAnimator {
         }
     }
 
-    // 3. Snappy Camera Roll & Hit Punch
     @SubscribeEvent
     public static void onComputeCamera(ViewportEvent.ComputeCameraAngles event) {
         Minecraft mc = Minecraft.getInstance();
         if (mc.player == null || mc.level == null) return;
-        if (cameraShakeIntensity <= 0.01F) return;
+        if (cameraShake <= 0.01F && cameraPitchKick <= 0.01F) return;
 
         int combo = COMBO_INDEX.getOrDefault(mc.player.getUUID(), 0);
         float dir = (combo == 1) ? -1.0F : 1.0F;
         if (combo == 2) {
-            event.setPitch(event.getPitch() + cameraShakeIntensity * 0.65F);
+            event.setPitch(event.getPitch() + cameraPitchKick);
         } else {
-            event.setRoll(event.getRoll() + dir * cameraShakeIntensity * 0.85F);
+            event.setRoll(event.getRoll() + dir * cameraShake * 0.85F);
+            event.setPitch(event.getPitch() + cameraPitchKick * 0.4F);
         }
     }
 }
