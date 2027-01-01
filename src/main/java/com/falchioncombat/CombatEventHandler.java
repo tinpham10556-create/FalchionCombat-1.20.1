@@ -38,8 +38,10 @@ public class CombatEventHandler {
             new DustParticleOptions(new Vector3f(1.0F, 0.85F, 0.2F), 1.25F);
 
     private static final Map<UUID, Long> PARRY_START = new HashMap<>();
+    private static final Map<UUID, Long> LAST_PLAYER_SWING = new HashMap<>();
     private static final Map<UUID, Integer> COMBO_STEP = new HashMap<>();
     private static final Map<UUID, Long> STAGGER_UNTIL = new HashMap<>();
+    private static final Map<UUID, Float> TARGET_POISE = new HashMap<>();
 
     @SubscribeEvent
     public static void onGuardStart(LivingEntityUseItemEvent.Start event) {
@@ -60,48 +62,64 @@ public class CombatEventHandler {
         long now = serverLevel.getGameTime();
         Entity directAttacker = event.getSource().getEntity();
 
-        // 1. Timed Parry & Guard when victim is holding right-click with a Falchion weapon
-        if (victim instanceof Player defender && defender.isUsingItem()
-                && defender.getUseItem().getItem() instanceof FalchionWeaponItem) {
-            long startTick = PARRY_START.getOrDefault(defender.getUUID(), -999L);
-            boolean isPerfectParry = (now - startTick) <= 10L;
+        // 1. Timed Parry, Normal Guard & Weapon Clash (Fiery Combat style)
+        if (victim instanceof Player defender && defender.getMainHandItem().getItem() instanceof FalchionWeaponItem) {
+            boolean isGuarding = defender.isUsingItem() && defender.getUseItem().getItem() instanceof FalchionWeaponItem;
+            long lastSwing = LAST_PLAYER_SWING.getOrDefault(defender.getUUID(), -999L);
+            boolean isClash = !isGuarding && (now - lastSwing) <= 6L && directAttacker instanceof LivingEntity;
 
-            if (isPerfectParry && directAttacker instanceof LivingEntity attacker) {
+            if (isClash) {
+                LivingEntity attacker = (LivingEntity) directAttacker;
                 event.setCanceled(true);
-                STAGGER_UNTIL.put(attacker.getUUID(), now + 50L);
-                attacker.addEffect(new MobEffectInstance(MobEffects.MOVEMENT_SLOWDOWN, 50, 5, false, true));
-                attacker.addEffect(new MobEffectInstance(MobEffects.WEAKNESS, 50, 3, false, true));
-
-                Vec3 push = attacker.position().subtract(defender.position()).normalize().scale(0.8);
-                attacker.setDeltaMovement(push.x, 0.25, push.z);
-
+                Vec3 away = attacker.position().subtract(defender.position()).normalize().scale(0.65);
+                attacker.setDeltaMovement(away.x, 0.2, away.z);
+                defender.setDeltaMovement(-away.x * 0.45, 0.12, -away.z * 0.45);
                 serverLevel.playSound(null, defender.getX(), defender.getY(), defender.getZ(),
-                        SoundEvents.ANVIL_LAND, SoundSource.PLAYERS, 1.0F, 1.55F);
+                        SoundEvents.ANVIL_PLACE, SoundSource.PLAYERS, 1.1F, 1.85F);
                 serverLevel.sendParticles(GOLD_SPARK,
-                        defender.getX(), defender.getY() + 1.2, defender.getZ(), 24, 0.5, 0.4, 0.5, 0.15);
-                serverLevel.sendParticles(ParticleTypes.CRIT,
-                        attacker.getX(), attacker.getY() + 2.2, attacker.getZ(), 10, 0.35, 0.2, 0.35, 0.1);
-
+                        (defender.getX() + attacker.getX()) * 0.5, defender.getY() + 1.25,
+                        (defender.getZ() + attacker.getZ()) * 0.5, 22, 0.35, 0.35, 0.35, 0.22);
                 if (defender instanceof ServerPlayer sp) {
                     sp.displayClientMessage(
-                            Component.literal("⚡ PARRY! GUARD BREAK").withStyle(ChatFormatting.GOLD, ChatFormatting.BOLD),
-                            true);
+                            Component.literal("⚔ CLASH!").withStyle(ChatFormatting.YELLOW, ChatFormatting.BOLD), true);
                 }
                 return;
-            } else {
-                // Normal Guard block
-                event.setAmount(event.getAmount() * 0.35F);
-                serverLevel.playSound(null, defender.getX(), defender.getY(), defender.getZ(),
-                        SoundEvents.SHIELD_BLOCK, SoundSource.PLAYERS, 1.0F, 0.9F);
-                serverLevel.sendParticles(GOLD_SPARK,
-                        defender.getX(), defender.getY() + 1.1, defender.getZ(), 10, 0.3, 0.3, 0.3, 0.08);
+            }
+
+            if (isGuarding) {
+                long startTick = PARRY_START.getOrDefault(defender.getUUID(), -999L);
+                boolean isPerfectParry = (now - startTick) <= 10L;
+
+                if (isPerfectParry && directAttacker instanceof LivingEntity attacker) {
+                    event.setCanceled(true);
+                    triggerStagger(serverLevel, attacker, now);
+                    Vec3 push = attacker.position().subtract(defender.position()).normalize().scale(0.8);
+                    attacker.setDeltaMovement(push.x, 0.25, push.z);
+                    serverLevel.playSound(null, defender.getX(), defender.getY(), defender.getZ(),
+                            SoundEvents.ANVIL_LAND, SoundSource.PLAYERS, 1.0F, 1.55F);
+                    serverLevel.sendParticles(GOLD_SPARK,
+                            defender.getX(), defender.getY() + 1.2, defender.getZ(), 26, 0.5, 0.4, 0.5, 0.16);
+                    if (defender instanceof ServerPlayer sp) {
+                        sp.displayClientMessage(
+                                Component.literal("⚡ PARRY! POISE BREAK").withStyle(ChatFormatting.GOLD, ChatFormatting.BOLD),
+                                true);
+                    }
+                    return;
+                } else {
+                    event.setAmount(event.getAmount() * 0.35F);
+                    serverLevel.playSound(null, defender.getX(), defender.getY(), defender.getZ(),
+                            SoundEvents.SHIELD_BLOCK, SoundSource.PLAYERS, 1.0F, 0.9F);
+                    serverLevel.sendParticles(GOLD_SPARK,
+                            defender.getX(), defender.getY() + 1.1, defender.getZ(), 10, 0.3, 0.3, 0.3, 0.08);
+                }
             }
         }
 
-        // 2. Player melee combo, crescent slash VFX, blood splatter & cleave
+        // 2. Player melee combo, Poise damage, crescent slash VFX, blood & cleave
         if (directAttacker instanceof Player attacker) {
             ItemStack main = attacker.getMainHandItem();
             if (main.getItem() instanceof FalchionWeaponItem weapon) {
+                LAST_PLAYER_SWING.put(attacker.getUUID(), now);
                 int step = COMBO_STEP.getOrDefault(attacker.getUUID(), 0);
                 COMBO_STEP.put(attacker.getUUID(), (step + 1) % 3);
 
@@ -112,10 +130,23 @@ public class CombatEventHandler {
                 if (isStaggered) {
                     dmg *= 1.8F;
                     STAGGER_UNTIL.remove(victim.getUUID());
+                    TARGET_POISE.put(victim.getUUID(), 100.0F);
                 } else if (step == 2) {
                     dmg *= 1.25F;
                 }
                 event.setAmount(dmg);
+
+                // Apply Poise damage based on weapon weight
+                float poiseDmg = weapon.weaponType == 2 ? 48.0F : (weapon.weaponType == 1 ? 36.0F : 26.0F);
+                if (step == 2) poiseDmg *= 1.35F;
+                float remPoise = TARGET_POISE.getOrDefault(victim.getUUID(), 100.0F) - poiseDmg;
+                boolean brokePoise = false;
+                if (!isStaggered && remPoise <= 0.0F) {
+                    triggerStagger(serverLevel, victim, now);
+                    remPoise = 0.0F;
+                    brokePoise = true;
+                }
+                TARGET_POISE.put(victim.getUUID(), Math.max(0.0F, remPoise));
 
                 spawnSlashArc(serverLevel, attacker, step, heavy);
                 spawnBlood(serverLevel, victim, heavy ? 16 : 9);
@@ -125,28 +156,32 @@ public class CombatEventHandler {
                             SoundEvents.PLAYER_ATTACK_SWEEP, SoundSource.PLAYERS, 1.2F, 0.75F);
                 }
 
-                // AoE cleave for Halberd & Claymore
                 if (weapon.weaponType == 1 || weapon.weaponType == 2) {
                     double cleaveRange = weapon.weaponType == 1 ? 2.4 : 2.0;
                     AABB area = victim.getBoundingBox().inflate(cleaveRange, 0.8, cleaveRange);
                     for (LivingEntity other : serverLevel.getEntitiesOfClass(LivingEntity.class, area)) {
-                        if (other == victim || other == attacker) continue;
-                        if (other instanceof Player) continue;
+                        if (other == victim || other == attacker || other instanceof Player) continue;
                         other.hurt(serverLevel.damageSources().playerAttack(attacker), dmg * 0.55F);
                         spawnBlood(serverLevel, other, 6);
                     }
                 }
 
-                // Floating damage readout in action bar
                 if (attacker instanceof ServerPlayer sp) {
-                    String tag = isStaggered ? " CRIT!" : (step == 2 ? " FINISHER" : "");
-                    ChatFormatting color = isStaggered ? ChatFormatting.GOLD : (heavy ? ChatFormatting.RED : ChatFormatting.WHITE);
-                    sp.displayClientMessage(
-                            Component.literal(String.format(Locale.ROOT, "⚔ %.1f%s", dmg, tag)).withStyle(color, ChatFormatting.BOLD),
-                            true);
+                    String status = isStaggered ? " CRIT!" : (brokePoise ? " POISE BREAK!" : (step == 2 ? " FINISHER" : ""));
+                    String msg = String.format(Locale.ROOT, "⚔ %.1f%s  |  POISE %.0f/100", dmg, status, remPoise);
+                    ChatFormatting color = (isStaggered || brokePoise) ? ChatFormatting.GOLD : (heavy ? ChatFormatting.RED : ChatFormatting.WHITE);
+                    sp.displayClientMessage(Component.literal(msg).withStyle(color, ChatFormatting.BOLD), true);
                 }
             }
         }
+    }
+
+    private static void triggerStagger(ServerLevel level, LivingEntity target, long now) {
+        STAGGER_UNTIL.put(target.getUUID(), now + 50L);
+        target.addEffect(new MobEffectInstance(MobEffects.MOVEMENT_SLOWDOWN, 50, 5, false, true));
+        target.addEffect(new MobEffectInstance(MobEffects.WEAKNESS, 50, 3, false, true));
+        level.sendParticles(ParticleTypes.CRIT,
+                target.getX(), target.getY() + target.getBbHeight() + 0.3, target.getZ(), 14, 0.35, 0.2, 0.35, 0.12);
     }
 
     private static void spawnSlashArc(ServerLevel level, LivingEntity attacker, int combo, boolean heavy) {
@@ -155,17 +190,16 @@ public class CombatEventHandler {
         Vec3 origin = attacker.position().add(0, 1.25, 0).add(look.scale(1.6));
         DustParticleOptions color = heavy ? CRIMSON_SLASH : SILVER_SLASH;
 
-        int points = 14;
+        int points = 16;
         for (int i = 0; i < points; i++) {
             double t = -1.0 + (2.0 * i) / (points - 1);
             Vec3 offset;
             if (combo == 0) {
-                offset = right.scale(t * 1.65).add(0, t * 0.45, 0).add(look.scale((1.0 - t * t) * 0.8));
+                offset = right.scale(t * 1.65).add(0, t * 0.45, 0).add(look.scale((1.0 - t * t) * 0.85));
             } else if (combo == 1) {
-                offset = right.scale(-t * 1.75).add(0, -t * 0.35, 0).add(look.scale((1.0 - t * t) * 0.85));
+                offset = right.scale(-t * 1.75).add(0, -t * 0.35, 0).add(look.scale((1.0 - t * t) * 0.9));
             } else {
-                // Overhead vertical chop
-                offset = new Vec3(0, -t * 1.5, 0).add(look.scale((1.0 - t * t) * 1.0));
+                offset = new Vec3(0, -t * 1.55, 0).add(look.scale((1.0 - t * t) * 1.05));
             }
             Vec3 p = origin.add(offset);
             level.sendParticles(color, p.x, p.y, p.z, 1, 0.02, 0.02, 0.02, 0.0);
@@ -180,8 +214,15 @@ public class CombatEventHandler {
 
     @SubscribeEvent
     public static void onServerTick(TickEvent.ServerTickEvent event) {
-        if (event.phase != TickEvent.Phase.END || STAGGER_UNTIL.isEmpty()) return;
-        if (event.getServer().getTickCount() % 5 != 0) return;
+        if (event.phase != TickEvent.Phase.END) return;
+        int ticks = event.getServer().getTickCount();
+
+        // Slow poise recovery every 10 ticks
+        if (ticks % 10 == 0 && !TARGET_POISE.isEmpty()) {
+            TARGET_POISE.replaceAll((id, val) -> Math.min(100.0F, val + 2.5F));
+        }
+
+        if (STAGGER_UNTIL.isEmpty() || ticks % 5 != 0) return;
 
         long now = event.getServer().overworld().getGameTime();
         Iterator<Map.Entry<UUID, Long>> it = STAGGER_UNTIL.entrySet().iterator();
